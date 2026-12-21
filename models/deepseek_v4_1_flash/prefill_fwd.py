@@ -1150,23 +1150,26 @@ def prefill_fwd(
             cp_group_base, cp_rank, group_size=CP_SIZE, projected=False,
         )
 
-    head_rows = CAPACITY
-    head_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
-    # Use a pl.graph phase boundary so A5 HBG calendar training skips the O(N^2)
-    # whole-calendar barrier-cut solver on 20k-task 4K prefill graphs.
-    with pl.graph("prefill_head_norm"):
-        hc_head_norm(x_hc_out, pre_mix_out, final_norm_weight, head_normalized, worker_limit=64)
-    lm_head(
-        head_normalized, lm_head_weight, logit_rows, logits,
-        head_hidden, head_hidden_done, head_logits, head_logits_done,
-        rank, PREFILL_LOGIT_ROWS,
-    )
-    clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
-    sample_rows = pl.tensor.dim(sampling_temperatures, 0)
-    sample(
-        logits[:sample_rows, :], sampling_temperatures, sampling_top_ks, sampling_top_ps,
-        sampling_seeds, sampling_positions, sampled_ids,
-    )
+    # The caller may mark the first logit row as -2 on every rank when
+    # no request needs an output token. Keep backbone and DSpark KV work intact.
+    if pl.read(logit_rows, [0]) != -2:
+        head_rows = CAPACITY
+        head_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
+        # Use a pl.graph phase boundary so A5 HBG calendar training skips the O(N^2)
+        # whole-calendar barrier-cut solver on 20k-task 4K prefill graphs.
+        with pl.graph("prefill_head_norm"):
+            hc_head_norm(x_hc_out, pre_mix_out, final_norm_weight, head_normalized, worker_limit=64)
+        lm_head(
+            head_normalized, lm_head_weight, logit_rows, logits,
+            head_hidden, head_hidden_done, head_logits, head_logits_done,
+            rank, PREFILL_LOGIT_ROWS,
+        )
+        clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
+        sample_rows = pl.tensor.dim(sampling_temperatures, 0)
+        sample(
+            logits[:sample_rows, :], sampling_temperatures, sampling_top_ks, sampling_top_ps,
+            sampling_seeds, sampling_positions, sampled_ids,
+        )
     return logits, sampled_ids
 
 
@@ -2487,6 +2490,9 @@ if __name__ == "__main__":
     add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir")
+    parser.add_argument(
+        "--skip-output-head", action="store_true", help="validate non-terminal prefill state without logits",
+    )
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
     parser.add_argument("--dump-passes", action="store_true")
     parser.add_argument("--enable-scope-stats", action="store_true")
@@ -2511,6 +2517,10 @@ if __name__ == "__main__":
         # Exercise both a full request and a bounded suffix in the default forward check.
         args.replay_lens = [[CAPACITY], [CAPACITY // 4]]
     specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)
+    if args.skip_output_head and not args.compile_only:
+        logit_rows = specs[DSPARK_PREFILL_TENSORS.index("logit_rows")].init_value
+        logit_rows.fill_(-1)
+        logit_rows[:, 0] = -2
     config = dict(
         backend_type=args.backend_type, execution_mode=args.execution_mode,
         dump_passes=args.dump_passes, enable_scope_stats=args.enable_scope_stats,
@@ -2540,7 +2550,10 @@ if __name__ == "__main__":
             print("[FWD] Shared WKV replay checks RoPE profiles only. Recompile to check layer identity.")
         _check_prefill_window_cache(specs, result.tensors["window_cache"])
         target_hidden = result.tensors["dspark_target_hidden"]
-        for name in ("x_hc_out", "pre_mix_out", "logits"):
+        output_names = ("x_hc_out", "pre_mix_out")
+        if not args.skip_output_head:
+            output_names += ("logits",)
+        for name in output_names:
             if not torch.isfinite(result.tensors[name]).all():
                 raise AssertionError(f"prefill {name} contains non-finite values")
         if not torch.isfinite(target_hidden.float()).all():
@@ -2578,7 +2591,7 @@ if __name__ == "__main__":
                         f"(expected={expected_logit:.4f}, max_err={max_err:.4f})"
                     )
                 checked_logits += 1
-        if checked_logits == 0 and any(active_rows):
+        if not args.skip_output_head and checked_logits == 0 and any(active_rows):
             raise AssertionError("expected at least one active prefill logit row to verify")
         for tap, layer in enumerate(DSPARK_TARGET_LAYER_IDS):
             tap_rows = target_hidden[:, :, tap * D : (tap + 1) * D]
