@@ -672,6 +672,7 @@ def prefill_fwd(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1150,9 +1151,9 @@ def prefill_fwd(
             cp_group_base, cp_rank, group_size=CP_SIZE, projected=False,
         )
 
-    # The caller may mark the first logit row as -2 on every rank when
-    # no request needs an output token. Keep backbone and DSpark KV work intact.
-    if pl.read(logit_rows, [0]) != -2:
+    # All ranks must agree on whether this batch needs an output token.
+    # The control tensor is host-only, separate from device logit row indices.
+    if pl.read(output_head_enabled, [rank, 0]) != 0:
         head_rows = CAPACITY
         head_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
         # Use a pl.graph phase boundary so A5 HBG calendar training skips the O(N^2)
@@ -1230,6 +1231,7 @@ def l2_prefill_fwd(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1297,7 +1299,7 @@ def l2_prefill_fwd(
         shared_w1, shared_w1_scale,
         shared_w2, shared_w2_scale,
         shared_w3, shared_w3_scale,
-        counts, replay_rows,
+        counts, output_head_enabled, replay_rows,
         position_ids, freqs_cos, freqs_sin,
         window_slots, history_slots, main_slots, main_map, window_indices,
         c2a_compressed_slots, c1a_compressed_slots,
@@ -1373,6 +1375,7 @@ def l3_prefill_fwd(
     shared_w3: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[RANKS, 2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[RANKS, 2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1471,7 +1474,7 @@ def l3_prefill_fwd(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts, replay_rows[rank],
+            counts, output_head_enabled, replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],
@@ -1548,6 +1551,7 @@ def l2_prefill_fwd_dspark(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1626,7 +1630,7 @@ def l2_prefill_fwd_dspark(
         shared_w1, shared_w1_scale,
         shared_w2, shared_w2_scale,
         shared_w3, shared_w3_scale,
-        counts, replay_rows,
+        counts, output_head_enabled, replay_rows,
         position_ids, freqs_cos, freqs_sin,
         window_slots, history_slots, main_slots, main_map, window_indices,
         c2a_compressed_slots, c1a_compressed_slots,
@@ -1710,6 +1714,7 @@ def l3_prefill_fwd_dspark(
     shared_w3: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[RANKS, 2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[RANKS, 2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1821,7 +1826,7 @@ def l3_prefill_fwd_dspark(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts, replay_rows[rank],
+            counts, output_head_enabled, replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],
@@ -2068,6 +2073,7 @@ def prepare_prefill_inputs(
         "initial_pre": initial_pre,
         "identity_rows": pad(torch.arange(count, dtype=torch.int32), -1),
         "counts": torch.tensor([count, count], dtype=torch.int32),
+        "output_head_enabled": torch.ones((1,), dtype=torch.int32),
         "replay_rows": pad(torch.arange(count, dtype=torch.int32), -1),
         "position_ids": pad(positions, -1).repeat(2, 1),
         "freqs_cos": freqs_cos, "freqs_sin": freqs_sin,
@@ -2518,9 +2524,7 @@ if __name__ == "__main__":
         args.replay_lens = [[CAPACITY], [CAPACITY // 4]]
     specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)
     if args.skip_output_head and not args.compile_only:
-        logit_rows = specs[DSPARK_PREFILL_TENSORS.index("logit_rows")].init_value
-        logit_rows.fill_(-1)
-        logit_rows[:, 0] = -2
+        specs[DSPARK_PREFILL_TENSORS.index("output_head_enabled")].init_value.zero_()
     config = dict(
         backend_type=args.backend_type, execution_mode=args.execution_mode,
         dump_passes=args.dump_passes, enable_scope_stats=args.enable_scope_stats,
@@ -2575,7 +2579,7 @@ if __name__ == "__main__":
                 if torch.count_nonzero(result.tensors[name][rank, count:]):
                     raise AssertionError(f"rank {rank} {name} has nonzero padding after {count} decoder rows")
             for req_idx, row_id in enumerate(logit_row_ids[rank].tolist()):
-                if row_id < 0:
+                if args.skip_output_head or row_id < 0:
                     continue
                 collapsed = (
                     result.tensors["x_hc_out"][rank, row_id].float()
