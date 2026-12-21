@@ -672,6 +672,7 @@ def prefill_fwd(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1150,23 +1151,26 @@ def prefill_fwd(
             cp_group_base, cp_rank, group_size=CP_SIZE, projected=False,
         )
 
-    head_rows = CAPACITY
-    head_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
-    # Use a pl.graph phase boundary so A5 HBG calendar training skips the O(N^2)
-    # whole-calendar barrier-cut solver on 20k-task 4K prefill graphs.
-    with pl.graph("prefill_head_norm"):
-        hc_head_norm(x_hc_out, pre_mix_out, final_norm_weight, head_normalized, worker_limit=64)
-    lm_head(
-        head_normalized, lm_head_weight, logit_rows, logits,
-        head_hidden, head_hidden_done, head_logits, head_logits_done,
-        rank, PREFILL_LOGIT_ROWS,
-    )
-    clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
-    sample_rows = pl.tensor.dim(sampling_temperatures, 0)
-    sample(
-        logits[:sample_rows, :], sampling_temperatures, sampling_top_ks, sampling_top_ps,
-        sampling_seeds, sampling_positions, sampled_ids,
-    )
+    # All ranks must agree on whether this batch needs an output token.
+    # The control tensor is host-only, separate from device logit row indices.
+    if pl.read(output_head_enabled, [rank, 0]) != 0:
+        head_rows = CAPACITY
+        head_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
+        # Use a pl.graph phase boundary so A5 HBG calendar training skips the O(N^2)
+        # whole-calendar barrier-cut solver on 20k-task 4K prefill graphs.
+        with pl.graph("prefill_head_norm"):
+            hc_head_norm(x_hc_out, pre_mix_out, final_norm_weight, head_normalized, worker_limit=64)
+        lm_head(
+            head_normalized, lm_head_weight, logit_rows, logits,
+            head_hidden, head_hidden_done, head_logits, head_logits_done,
+            rank, PREFILL_LOGIT_ROWS,
+        )
+        clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
+        sample_rows = pl.tensor.dim(sampling_temperatures, 0)
+        sample(
+            logits[:sample_rows, :], sampling_temperatures, sampling_top_ks, sampling_top_ps,
+            sampling_seeds, sampling_positions, sampled_ids,
+        )
     return logits, sampled_ids
 
 
@@ -1227,6 +1231,7 @@ def l2_prefill_fwd(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1294,7 +1299,7 @@ def l2_prefill_fwd(
         shared_w1, shared_w1_scale,
         shared_w2, shared_w2_scale,
         shared_w3, shared_w3_scale,
-        counts, replay_rows,
+        counts, output_head_enabled, replay_rows,
         position_ids, freqs_cos, freqs_sin,
         window_slots, history_slots, main_slots, main_map, window_indices,
         c2a_compressed_slots, c1a_compressed_slots,
@@ -1370,6 +1375,7 @@ def l3_prefill_fwd(
     shared_w3: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[RANKS, 2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[RANKS, 2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1468,7 +1474,7 @@ def l3_prefill_fwd(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts, replay_rows[rank],
+            counts, output_head_enabled, replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],
@@ -1545,6 +1551,7 @@ def l2_prefill_fwd_dspark(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1623,7 +1630,7 @@ def l2_prefill_fwd_dspark(
         shared_w1, shared_w1_scale,
         shared_w2, shared_w2_scale,
         shared_w3, shared_w3_scale,
-        counts, replay_rows,
+        counts, output_head_enabled, replay_rows,
         position_ids, freqs_cos, freqs_sin,
         window_slots, history_slots, main_slots, main_map, window_indices,
         c2a_compressed_slots, c1a_compressed_slots,
@@ -1707,6 +1714,7 @@ def l3_prefill_fwd_dspark(
     shared_w3: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    output_head_enabled: pl.Tensor[[RANKS, 1], pl.INT32],
     replay_rows: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[RANKS, 2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[RANKS, 2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1818,7 +1826,7 @@ def l3_prefill_fwd_dspark(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts, replay_rows[rank],
+            counts, output_head_enabled, replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],
@@ -2065,6 +2073,7 @@ def prepare_prefill_inputs(
         "initial_pre": initial_pre,
         "identity_rows": pad(torch.arange(count, dtype=torch.int32), -1),
         "counts": torch.tensor([count, count], dtype=torch.int32),
+        "output_head_enabled": torch.ones((1,), dtype=torch.int32),
         "replay_rows": pad(torch.arange(count, dtype=torch.int32), -1),
         "position_ids": pad(positions, -1).repeat(2, 1),
         "freqs_cos": freqs_cos, "freqs_sin": freqs_sin,
@@ -2487,6 +2496,9 @@ if __name__ == "__main__":
     add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir")
+    parser.add_argument(
+        "--skip-output-head", action="store_true", help="validate non-terminal prefill state without logits",
+    )
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
     parser.add_argument("--dump-passes", action="store_true")
     parser.add_argument("--enable-scope-stats", action="store_true")
@@ -2511,6 +2523,8 @@ if __name__ == "__main__":
         # Exercise both a full request and a bounded suffix in the default forward check.
         args.replay_lens = [[CAPACITY], [CAPACITY // 4]]
     specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)
+    if args.skip_output_head and not args.compile_only:
+        specs[DSPARK_PREFILL_TENSORS.index("output_head_enabled")].init_value.zero_()
     config = dict(
         backend_type=args.backend_type, execution_mode=args.execution_mode,
         dump_passes=args.dump_passes, enable_scope_stats=args.enable_scope_stats,
@@ -2540,7 +2554,10 @@ if __name__ == "__main__":
             print("[FWD] Shared WKV replay checks RoPE profiles only. Recompile to check layer identity.")
         _check_prefill_window_cache(specs, result.tensors["window_cache"])
         target_hidden = result.tensors["dspark_target_hidden"]
-        for name in ("x_hc_out", "pre_mix_out", "logits"):
+        output_names = ("x_hc_out", "pre_mix_out")
+        if not args.skip_output_head:
+            output_names += ("logits",)
+        for name in output_names:
             if not torch.isfinite(result.tensors[name]).all():
                 raise AssertionError(f"prefill {name} contains non-finite values")
         if not torch.isfinite(target_hidden.float()).all():
@@ -2562,7 +2579,7 @@ if __name__ == "__main__":
                 if torch.count_nonzero(result.tensors[name][rank, count:]):
                     raise AssertionError(f"rank {rank} {name} has nonzero padding after {count} decoder rows")
             for req_idx, row_id in enumerate(logit_row_ids[rank].tolist()):
-                if row_id < 0:
+                if args.skip_output_head or row_id < 0:
                     continue
                 collapsed = (
                     result.tensors["x_hc_out"][rank, row_id].float()
@@ -2578,7 +2595,7 @@ if __name__ == "__main__":
                         f"(expected={expected_logit:.4f}, max_err={max_err:.4f})"
                     )
                 checked_logits += 1
-        if checked_logits == 0 and any(active_rows):
+        if not args.skip_output_head and checked_logits == 0 and any(active_rows):
             raise AssertionError("expected at least one active prefill logit row to verify")
         for tap, layer in enumerate(DSPARK_TARGET_LAYER_IDS):
             tap_rows = target_hidden[:, :, tap * D : (tap + 1) * D]
